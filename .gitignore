@@ -34,3 +34,4 @@ docker-compose.override.yml
 .vscode/
 .idea/
 *.code-workspace
+requirements.backup.txt

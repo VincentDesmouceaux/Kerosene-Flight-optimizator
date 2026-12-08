@@ -1,26 +1,47 @@
-# Dockerfile - Web / live animation
-FROM python:3.11-slim
+FROM python:3.11-slim-trixie
 
-ENV PYTHONUNBUFFERED=1 MPLBACKEND=Agg
+LABEL maintainer="Vincent Desmouceaux"
+LABEL description="Kerosene Flight Optimizator"
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MPLBACKEND=Agg \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1
 
 WORKDIR /app
 
-# System deps for matplotlib PNG
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpng-dev \
-    libjpeg-dev \
+# Security patches
+RUN apt-get update \
+    && apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/*
 
-# Python deps
+# Secure Python packaging tools
+RUN python -m pip install --no-cache-dir --upgrade \
+    pip "setuptools>=78.1.1" wheel
+
+# Production dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
 
-# App code
-COPY src/ ./src/
+RUN python -m pip install --no-cache-dir -r requirements.txt \
+    && python -m pip install --upgrade "setuptools>=78.1.1" \
+    && python -m pip check
 
-# Kerosene Optimisator runs from src/
+# Remove pip from production runtime
+RUN python -m pip uninstall -y pip
+
+# Non-root runtime
+RUN groupadd --system appgroup \
+    && useradd --system --gid appgroup --create-home appuser
+
+COPY --chown=appuser:appgroup src/ ./src/
+
 WORKDIR /app/src
 
-EXPOSE 8080
+USER appuser
 
-CMD ["python", "app_web.py"]
+EXPOSE 10000
+
+CMD ["sh", "-c", "exec gunicorn --workers 1 --worker-class gthread --threads 4 --timeout 120 --bind 0.0.0.0:${PORT:-10000} app_web:app"]
