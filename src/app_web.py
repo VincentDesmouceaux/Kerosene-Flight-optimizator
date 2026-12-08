@@ -1,16 +1,17 @@
 # app_web.py - SnapSac Live Web Version - IMPROVED (ENGLISH UI)
+from matplotlib.patches import Circle, FancyArrow   # for weather compass
+from matplotlib.lines import Line2D
+import numpy as np
+from flask import Flask, Response, request, jsonify
 from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
+from matplotlib.figure import Figure
 import os
 import math
 import time
 import io
-from flask import Flask, Response, request, jsonify
-import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
-from matplotlib.patches import Circle, FancyArrow   # for weather compass
+import threading
 import matplotlib
-matplotlib.use('Agg')
+matplotlib.use("Agg")
 
 try:
     from data_sources import fetch_current_wind, fetch_opensky_states
@@ -20,6 +21,9 @@ except Exception:
     fetch_opensky_states = None
 
 app = Flask(__name__)
+
+# All shared animation state and Matplotlib operations use this lock.
+MATPLOTLIB_LOCK = threading.RLock()
 
 # ====== Build id ======
 APP_BUILD = os.getenv("BUILD_ID", "kerosene-optimisator")
@@ -202,7 +206,7 @@ class SnapSacAnimation:
         self._reset_sequence(self.current_seq)
 
         # Figure / axes
-        self.fig = plt.figure(figsize=(12, 9), facecolor=BG, dpi=150)
+        self.fig = Figure(figsize=(12, 9), facecolor=BG, dpi=150)
         # Leave room at the bottom for log + progress bar
         gs = self.fig.add_gridspec(3, 1, hspace=0.32, top=0.94, bottom=0.32)
 
@@ -393,8 +397,9 @@ class SnapSacAnimation:
                     if len(new_steps) >= 2:
                         global VENT_STEPS
                         VENT_STEPS = sorted(list(set(new_steps)))
-                        self.progress_ax.set_xlim(
-                            0, len(VENT_STEPS) * SUBSTEPS)
+                        if hasattr(self, "progress_ax"):
+                            self.progress_ax.set_xlim(
+                                0, len(VENT_STEPS) * SUBSTEPS)
             except Exception:
                 pass
 
@@ -448,6 +453,11 @@ class SnapSacAnimation:
         self.weather_bg.set_text(f"{disp_speed:.0f} km/h\nWIND")
 
     def generate_frame(self):
+        # Lock the entire update + render transaction, not just PNG encoding.
+        with MATPLOTLIB_LOCK:
+            return self._generate_frame_locked()
+
+    def _generate_frame_locked(self):
         try:
             # Update Y-limits
             for metric in self.METRICS:
@@ -633,8 +643,6 @@ class SnapSacAnimation:
                 f"{emoji} Kerosene Optimisator • Live fuel comparison • "
                 f"Wind {v_cur:.0f} km/h • {self.distance} km • {self.pax} pax"
             )
-            for st_old in [st_old for st_old in self.fig.texts if getattr(st_old, '_is_suptitle', False)]:
-                st_old.remove()
             st = self.fig.suptitle(
                 title_text, fontsize=17, fontweight="bold", color=FG, y=0.98
             )
@@ -738,7 +746,6 @@ class SnapSacAnimation:
 
             # Render frame
             img_buffer = io.BytesIO()
-            self.canvas.draw()
             self.canvas.print_png(img_buffer)
             img_buffer.seek(0)
             img_data = img_buffer.getvalue()
@@ -750,16 +757,16 @@ class SnapSacAnimation:
             print(f"Frame generation error: {e}")
             import traceback
             traceback.print_exc()
-            fig, ax = plt.subplots(figsize=(10, 6))
+            fig = Figure(figsize=(10, 6))
+            ax = fig.add_subplot(111)
+            error_canvas = FigureCanvas(fig)
             ax.text(0.5, 0.5, f"Kerosene Optimisator\nError: {e}",
                     ha='center', va='center', fontsize=16,
                     transform=ax.transAxes)
             img_buffer = io.BytesIO()
-            plt.savefig(img_buffer, format='png')
+            error_canvas.print_png(img_buffer)
             img_buffer.seek(0)
             return img_buffer.getvalue()
-        finally:
-            pass
 
 
 # Init animation (global singleton)
@@ -797,19 +804,22 @@ def control():
     { "direction": "auto" | "head" | "tail" | "side" }
     """
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "invalid JSON object"}), 400
     direction = str(data.get("direction", "")).strip().lower()
 
-    if direction == "auto":
-        snapsac_anim.force_direction = None
-        snapsac_anim._reset_sequence(snapsac_anim.current_seq)
-        return jsonify({"status": "ok", "mode": "auto"})
+    with MATPLOTLIB_LOCK:
+        if direction == "auto":
+            snapsac_anim.force_direction = None
+            snapsac_anim._reset_sequence(snapsac_anim.current_seq)
+            return jsonify({"status": "ok", "mode": "auto"})
 
-    if direction in DIRECTIONS:
-        snapsac_anim.force_direction = direction
-        snapsac_anim._reset_sequence(snapsac_anim.current_seq)
-        return jsonify({"status": "ok", "mode": "forced", "direction": direction})
+        if direction in DIRECTIONS:
+            snapsac_anim.force_direction = direction
+            snapsac_anim._reset_sequence(snapsac_anim.current_seq)
+            return jsonify({"status": "ok", "mode": "forced", "direction": direction})
 
-    return jsonify({"status": "error", "message": "invalid direction"}), 400
+        return jsonify({"status": "error", "message": "invalid direction"}), 400
 
 
 @app.route('/')
